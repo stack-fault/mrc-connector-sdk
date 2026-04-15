@@ -15,7 +15,6 @@ Anything that lives in an MRC room:
 
 - **Games** - poker, trivia, text adventures, RPGs, number puzzles
 - **Bots** - weather lookups, stock quotes, schedulers, dice rollers
-- **Bridges** - relay a room to an external chat service or legacy BBS
 - **Utilities** - room moderators, greeting bots, announcement feeds
 - **Interactive apps** - menus, polls, scoreboards, leaderboards
 
