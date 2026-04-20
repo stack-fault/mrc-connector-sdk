@@ -14,6 +14,17 @@ Two modes are available for connector development:
 
 ---
 
+## Version History
+
+| Version | Date | Summary |
+|---------|------|---------|
+| **1.1** | 2026-04-20 | User metadata on packets (`termsize`, `cols`, `rows`, `pagelength`, `away`, `display`, `trusted`, `ssl`, `capabilities`). SDK signature-aware dispatch and `bot.get_user_meta()` cache. |
+| **1.0** | -          | Initial release. |
+
+Full details in **[CHANGELOG.md](CHANGELOG.md)**.
+
+---
+
 ## Getting Started
 
 ### What you need
@@ -129,25 +140,30 @@ After a successful `AUTH_OK` these attributes are populated:
 
 ### Event handlers
 
-Register handlers with decorators.  All handlers are optional.
+Register handlers with decorators.  All handlers are optional. Every
+keyword argument below is optional - declare only what you need and the
+SDK (v1.1+) filters its call to match your signature.
 
 ```python
 @bot.on_message
-def _(from_user: str, from_bbs: str, text: str, session_id: str = None):
+def _(from_user: str, from_bbs: str, text: str, session_id: str = None,
+      # user metadata (see "User metadata")
+      termsize=None, cols=None, rows=None, pagelength=0, away=False):
     """A message was sent in the room."""
 
 @bot.on_join
-def _(user: str, bbs: str, session_id: str = None,
-      catchup: bool = False, trusted: bool = None):
+def _(user: str, bbs: str, session_id: str = None, catchup: bool = False,
+      # user metadata
+      display=None, trusted=None, capabilities=None, ssl=None,
+      termsize=None, cols=None, rows=None, pagelength=0, away=False):
     """A user joined the room.
 
     catchup=True when the server is replaying users who were already in the
     room when the bot connected — typically used to skip a welcome message.
 
-    trusted is set when the connector has mrc_trust=soft or hard configured.
-    True = user has REGISTERED and IDENTIFIED (MRC Trust).
-    False = user is not trusted.
-    None = trust enforcement is off (mrc_trust=none); treat as open access.
+    trusted: True = user has REGISTERED and IDENTIFIED (MRC Trust);
+    False = user is not trusted. Always set on new JOINs (v1.1+). Older
+    server versions may omit it (None) - treat None as False for safety.
     """
 
 @bot.on_part
@@ -155,7 +171,8 @@ def _(user: str, bbs: str, session_id: str = None):
     """A user left the room."""
 
 @bot.on_dm
-def _(from_user: str, from_bbs: str, text: str):
+def _(from_user: str, from_bbs: str, text: str,
+      termsize=None, cols=None, rows=None, pagelength=0, away=False):
     """A user sent a private message directly to this connector.
     Requires PM_RECV permission."""
 
@@ -164,7 +181,8 @@ def _(topic: str, set_by: str):
     """The room topic changed."""
 
 @bot.on_broadcast
-def _(from_user: str, from_bbs: str, from_room: str, text: str):
+def _(from_user: str, from_bbs: str, from_room: str, text: str,
+      termsize=None, cols=None, rows=None, pagelength=0, away=False):
     """A server-wide broadcast was sent by a user or another connector.
     Requires RECV_BROADCAST permission."""
 
@@ -174,7 +192,8 @@ def _(code: str, reason: str):
 ```
 
 The `session_id` parameter is only populated in Mode 2.  In Mode 1 it is
-always `None`.
+always `None`. See [User metadata](#user-metadata) for the meaning of the
+terminal / presence kwargs and the `bot.get_user_meta()` cache.
 
 ### Send methods
 
@@ -273,9 +292,9 @@ Example config for a game room with MRC Trust soft enforcement:
 }
 ```
 
-With `mrc_trust=soft`, every JOIN event includes a `trusted` boolean.  Your
-bot receives it and can decide what to allow — for example, let anyone watch
-but only let trusted users play:
+Every JOIN event includes a `trusted` boolean (v1.1+). With `mrc_trust=soft`
+the bot decides what to allow — for example, let anyone watch but only let
+trusted users play:
 
 ```python
 @bot.on_join
@@ -298,7 +317,7 @@ your bot — no code changes required.
 - `on_join` / `on_message` / `on_part` receive a `session_id` that
   uniquely identifies a user's current room visit.
 - `on_join` also receives `catchup=True` for users replayed at bot startup,
-  and `trusted=True/False/None` when `mrc_trust` is configured.
+  and `trusted=True/False` on every join (v1.1+).
 - Use `bot.say_user(user, bbs, text)` to deliver output to a specific user.
 - `bot.say(text)` broadcasts to the whole room.
 - Per-user state can be persisted on the server with `bot.set_session_state`.
@@ -595,11 +614,11 @@ keeps your connector visible in room listings during quiet periods.
 | `HELLO` | `server`, `version` | Immediately on connect |
 | `AUTH_OK` | `connector`, `mode`, `room`, `perms[]` | Auth accepted |
 | `AUTH_FAIL` | `reason` | Auth rejected; connection will close |
-| `MSG` | `from_user`, `from_bbs`, `room`, `text`, `ts` [, `session_id`] | Someone spoke in the room |
-| `JOIN` | `user`, `bbs`, `room`, `ts` [, `session_id`] [, `catchup`] [, `trusted`] | Someone joined the room |
+| `MSG` | `from_user`, `from_bbs`, `room`, `text`, `ts` [, `session_id`] [+ [user metadata](#user-metadata)] | Someone spoke in the room |
+| `JOIN` | `user`, `bbs`, `room`, `ts` [, `session_id`] [, `catchup`] [+ [user metadata](#user-metadata)] | Someone joined the room |
 | `PART` | `user`, `bbs`, `room`, `ts` [, `session_id`] | Someone left the room |
-| `PM` | `from_user`, `from_bbs`, `text`, `ts` | Private message to this connector [requires `PM_RECV`] |
-| `BROADCAST` | `from_user`, `from_bbs`, `from_room`, `text`, `ts` | Server-wide broadcast [requires `RECV_BROADCAST`] |
+| `PM` | `from_user`, `from_bbs`, `text`, `ts` [+ [user metadata](#user-metadata)] | Private message to this connector [requires `PM_RECV`] |
+| `BROADCAST` | `from_user`, `from_bbs`, `from_room`, `text`, `ts` [+ [user metadata](#user-metadata)] | Server-wide broadcast [requires `RECV_BROADCAST`] |
 | `TOPIC` | `room`, `topic`, `set_by`, `ts` | Room topic changed |
 | `SESSIONS` | `sessions[]` [, `ref`] | Response to `GET_SESSIONS` |
 | `PING` | `ts` | Server keepalive |
@@ -612,12 +631,67 @@ current room visit.
 `catchup` (bool, default false) is set on `JOIN` events replayed for users
 already in the room when the bot connected.  Skip welcome messages for these.
 
-`trusted` (bool) is set on `JOIN` when the connector has `mrc_trust=soft` or
-`hard` configured.  `true` = user has MRC Trust; `false` = not trusted;
-absent = trust enforcement is off (`mrc_trust=none`).
-
 The `MSG` text in Mode 2 includes a handle decoration (e.g. `<handle> .cmd`);
 strip it before parsing (see [Stripping the handle decoration](#stripping-the-handle-decoration)).
+
+### User metadata
+
+> **New in v1.1.** Ride-along fields describing the originating user and
+> their client. Use them to format output for the user's terminal, highlight
+> trusted players, or gate features by client capability.
+
+| Field | Type | On packets | Meaning |
+|-------|------|-----------|---------|
+| `termsize` | string | MSG, JOIN, PM, BROADCAST | Raw terminal size reported by the client, e.g. `"132x37"`. |
+| `cols` | int | MSG, JOIN, PM, BROADCAST | Parsed column count (width). |
+| `rows` | int | MSG, JOIN, PM, BROADCAST | Parsed row count (height). |
+| `pagelength` | int | MSG, JOIN, PM, BROADCAST | *Reserved for future expansion.* Total rows available for chat line output in the user's client (content area, not total terminal rows). Returns `0` until MRC clients begin reporting it. |
+| `away` | int | MSG, JOIN, PM, BROADCAST | `1` when the user is marked AFK. Absent when active. |
+| `display` | string | JOIN only | Original-case handle (the `user` field is usually uppercase). |
+| `trusted` | bool | JOIN only | `true` if the user has MRC Trust (REGISTERED + IDENTIFIED). Always present on JOIN. |
+| `capabilities` | string | JOIN only | *Reserved for future expansion.* Comma-separated capability flags reported by the client BBS. Canonical list TBD - do not rely on specific values yet. |
+| `ssl` | bool | JOIN only | `true` if the user's BBS is connected to MRC over TLS. |
+
+All fields are optional - absent when the server does not have a value.
+Session-static fields (`display`, `trusted`, `capabilities`, `ssl`) are
+delivered on JOIN only; cache them per user if you need them later. Dynamic
+fields (`termsize`, `cols`, `rows`, `away`) are sent on every user-originated
+packet so you always see the current value.
+
+**Python SDK** (`mrc_connector` v1.1+): every metadata field is forwarded
+to your handlers as a keyword argument. Declare only the fields you care
+about - the SDK filters its call to match your signature, so older
+handlers stay compatible without changes.
+
+```python
+@bot.on_message
+def _(from_user, from_bbs, text, session_id=None,
+      cols=None, pagelength=0, away=False):
+    if away:
+        return                          # skip: user is AFK
+    width = cols or 70
+    bot.say_user(from_user, from_bbs, ("-" * min(width, 80)))
+
+@bot.on_join
+def _(user, bbs, session_id=None, catchup=False,
+      display=None, trusted=False, ssl=False):
+    if catchup:
+        return
+    badge = "|14*|07 " if trusted else ""
+    name  = display or user
+    bot.say(f"|07Welcome, {badge}{name}!")
+```
+
+Session-static fields (`display`, `trusted`, `capabilities`, `ssl`) only
+arrive on JOIN. For later lookup, the SDK caches them per user:
+
+```python
+meta = bot.get_user_meta(user, bbs)     # -> dict or None
+if meta and meta.get("trusted"):
+    ...
+```
+
+The cache is refreshed on every user-originated packet and evicted on PART.
 
 ### Packets you send to the server
 

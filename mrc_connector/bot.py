@@ -12,11 +12,13 @@ Developers register handlers with decorators and call send helpers.
 No external dependencies — stdlib only.
 """
 
+import inspect
 import socket
 import ssl
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from typing import Callable, Optional
 
 from mrc_connector.protocol import (
@@ -33,6 +35,10 @@ from mrc_connector.protocol import (
 _RECV_BUFSIZE       = 8192
 _AUTH_TIMEOUT       = 30   # seconds to wait for AUTH_OK
 _HEARTBEAT_INTERVAL = 60   # send HEARTBEAT every N seconds to stay visible in /WHO
+_USER_META_CAP      = 1000
+
+_META_STATIC  = ("display", "trusted", "capabilities", "ssl")
+_META_DYNAMIC = ("termsize", "cols", "rows", "pagelength", "away")
 
 # Set to True to print every raw packet sent and received (useful during development)
 DEBUG_PACKETS = False
@@ -110,6 +116,10 @@ class MRCBot:
         # Periodic tasks: list of (interval, last_run, callable)
         self._tasks: list[tuple[float, float, Callable]] = []
         self._task_lock = threading.Lock()
+
+        # (user.upper(), bbs.upper()) -> latest metadata dict
+        self._user_meta: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
+        self._user_meta_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Decorator API
@@ -270,6 +280,17 @@ class MRCBot:
     def has_perm(self, perm: str) -> bool:
         """Return True if this connector has the given permission."""
         return perm in self.perms
+
+    def get_user_meta(self, user: str, bbs: str) -> Optional[dict]:
+        """Snapshot of cached metadata for a user, or None if unknown.
+
+        Populated on JOIN (all fields), refreshed on MSG/PM/BROADCAST
+        (dynamic fields only), evicted on PART.
+        """
+        key = (user.upper(), bbs.upper() if bbs else "")
+        with self._user_meta_lock:
+            entry = self._user_meta.get(key)
+            return dict(entry) if entry else None
 
     # Mode 2 helpers
     def get_sessions(self, ref: str = None) -> None:
@@ -560,29 +581,37 @@ class MRCBot:
             session_id = pkt.get("session_id")
             sid_tag    = f" [{session_id}]" if session_id else ""
             self._log(f"MSG [{room}]{sid_tag} {from_user}@{from_bbs}: {text[:120]}")
+            meta = self._extract_meta(pkt)
+            self._update_user_meta(from_user, from_bbs, meta, static=False)
             for fn in self._handlers[PKT_MSG]:
-                self._call(fn, from_user, from_bbs, text, session_id)
+                self._call(fn, from_user, from_bbs, text,
+                           session_id=session_id, **meta)
 
         elif ptype == PKT_PM:
             from_user = pkt.get("from_user", "")
             from_bbs  = pkt.get("from_bbs", "")
             text      = pkt.get("text", "")
             self._log(f"PM {from_user}@{from_bbs}: {text[:120]}")
+            meta = self._extract_meta(pkt)
+            self._update_user_meta(from_user, from_bbs, meta, static=False)
             for fn in self._handlers[PKT_PM]:
-                self._call(fn, from_user, from_bbs, text)
+                self._call(fn, from_user, from_bbs, text, **meta)
 
         elif ptype == PKT_JOIN:
             user       = pkt.get("user", "")
             bbs        = pkt.get("bbs", "")
             session_id = pkt.get("session_id")
             catchup    = bool(pkt.get("catchup", False))
-            trusted    = bool(pkt.get("trusted", False)) if "trusted" in pkt else None
+            meta       = self._extract_meta(pkt)
+            trusted    = meta["trusted"]
             sid_tag     = f" [{session_id}]" if session_id else ""
             catchup_tag = " (catchup)" if catchup else ""
             trust_tag   = f" trusted={trusted}" if trusted is not None else ""
             self._log(f"JOIN {user}@{bbs}{sid_tag}{catchup_tag}{trust_tag}")
+            self._update_user_meta(user, bbs, meta, static=True)
             for fn in self._handlers[PKT_JOIN]:
-                self._call(fn, user, bbs, session_id, catchup=catchup, trusted=trusted)
+                self._call(fn, user, bbs,
+                           session_id=session_id, catchup=catchup, **meta)
 
         elif ptype == PKT_PART:
             user       = pkt.get("user", "")
@@ -590,8 +619,9 @@ class MRCBot:
             session_id = pkt.get("session_id")
             sid_tag    = f" [{session_id}]" if session_id else ""
             self._log(f"PART {user}@{bbs}{sid_tag}")
+            self._evict_user_meta(user, bbs)
             for fn in self._handlers[PKT_PART]:
-                self._call(fn, user, bbs, session_id)
+                self._call(fn, user, bbs, session_id=session_id)
 
         elif ptype == PKT_TOPIC:
             topic  = pkt.get("topic", "")
@@ -613,8 +643,10 @@ class MRCBot:
             from_room = pkt.get("from_room", "")
             text      = pkt.get("text", "")
             self._log(f"BROADCAST {from_user}@{from_bbs} [{from_room}]: {text[:120]}")
+            meta = self._extract_meta(pkt)
+            self._update_user_meta(from_user, from_bbs, meta, static=False)
             for fn in self._handlers[PKT_BROADCAST]:
-                self._call(fn, from_user, from_bbs, from_room, text)
+                self._call(fn, from_user, from_bbs, from_room, text, **meta)
 
         elif ptype == PKT_SESSIONS:
             sessions = pkt.get("sessions", [])
@@ -627,11 +659,73 @@ class MRCBot:
             self._log(f"Unhandled packet type: {ptype}")
 
     def _call(self, fn: Callable, *args, **kwargs) -> None:
-        """Call a handler, catching and logging any exceptions."""
+        """Dispatch to a handler, filtering kwargs to its signature.
+
+        Handlers with **kwargs receive everything; others only receive named
+        kwargs they declare. Lets the wire format grow without churning
+        existing handler signatures.
+        """
         try:
+            if kwargs:
+                try:
+                    params = inspect.signature(fn).parameters
+                    has_var_kw = any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    )
+                    if not has_var_kw:
+                        kwargs = {k: v for k, v in kwargs.items() if k in params}
+                except (TypeError, ValueError):
+                    pass
             fn(*args, **kwargs)
         except Exception as e:
             self._log(f"Handler {fn.__name__} raised: {e}\n{traceback.format_exc()}")
+
+    # ------------------------------------------------------------------
+    # Internal: user metadata cache
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_meta(pkt: dict) -> dict:
+        return {
+            "termsize":     pkt.get("termsize"),
+            "cols":         pkt.get("cols"),
+            "rows":         pkt.get("rows"),
+            "pagelength":   int(pkt.get("pagelength") or 0),
+            "away":         bool(pkt.get("away")),
+            "display":      pkt.get("display"),
+            "trusted":      pkt.get("trusted") if "trusted" in pkt else None,
+            "capabilities": pkt.get("capabilities"),
+            "ssl":          pkt.get("ssl") if "ssl" in pkt else None,
+        }
+
+    def _update_user_meta(self, user: str, bbs: str,
+                          meta: dict, *, static: bool) -> None:
+        if not user:
+            return
+        key = (user.upper(), bbs.upper() if bbs else "")
+        with self._user_meta_lock:
+            entry = self._user_meta.get(key) or {}
+            for f in _META_DYNAMIC:
+                v = meta.get(f)
+                if v is not None:
+                    entry[f] = v
+            if static:
+                for f in _META_STATIC:
+                    v = meta.get(f)
+                    if v is not None:
+                        entry[f] = v
+            self._user_meta[key] = entry
+            self._user_meta.move_to_end(key)
+            while len(self._user_meta) > _USER_META_CAP:
+                self._user_meta.popitem(last=False)
+
+    def _evict_user_meta(self, user: str, bbs: str) -> None:
+        if not user:
+            return
+        key = (user.upper(), bbs.upper() if bbs else "")
+        with self._user_meta_lock:
+            self._user_meta.pop(key, None)
 
     # ------------------------------------------------------------------
     # Internal: scheduler

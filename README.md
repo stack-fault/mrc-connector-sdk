@@ -86,11 +86,15 @@ See **[DEVELOPER_REFERENCE.md](DEVELOPER_REFERENCE.md)** for the full
 technical documentation:
 
 - All event handlers and send methods
+- User metadata (terminal size, AFK, trust, display name)
 - MCI color codes for formatted output
 - Mode 2 session state and config options
 - MRC Trust enforcement
 - Permissions reference
 - Raw JSON protocol for non-Python implementations
+
+See **[CHANGELOG.md](CHANGELOG.md)** for the version history of both the
+wire protocol and the Python SDK.
 
 ---
 
